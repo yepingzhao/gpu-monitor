@@ -198,8 +198,11 @@ export function activate(context: vscode.ExtensionContext) {
     }),
 
     vscode.workspace.onDidChangeConfiguration(e => {
-      if (e.affectsConfiguration('gpuMonitor')) {
+      if (e.affectsConfiguration('gpuMonitor.servers') || e.affectsConfiguration('gpuMonitor.excludedServers')
+        || e.affectsConfiguration('gpuMonitor.connectionTimeout')) {
         reinitialize(false);
+      } else if (e.affectsConfiguration('gpuMonitor.refreshInterval')) {
+        resetAutoRefresh();
       }
     }),
 
