@@ -11,22 +11,53 @@ export interface SecretStore {
 // Remote command
 // ---------------------------------------------------------------------------
 
-/**
- * Shell one-liner that outputs three sections separated by known delimiters.
- *
- * Section 1 – GPU info:   index, name, util%, mem_used MiB, mem_total MiB, temp °C
- * Section 2 – Processes:  pid, process_name, used_memory (MiB), gpu_uuid
- * Section 3 – UUID map:   index, uuid
- */
-const REMOTE_CMD = [
+const GPU_INFO_QUERY = [
   "nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu",
-  "  --format=csv,noheader,nounits 2>/dev/null",
-  "; echo '__PROCS__'",
-  "; nvidia-smi --query-compute-apps=pid,process_name,used_memory,gpu_uuid",
-  "  --format=csv,noheader,nounits 2>/dev/null",
-  "; echo '__UUIDS__'",
-  "; nvidia-smi --query-gpu=index,uuid --format=csv,noheader 2>/dev/null",
+  "  --format=csv,noheader,nounits",
 ].join('');
+const MARKER_PREFIX = '__GPU_MONITOR__';
+const NO_NVIDIA_SMI_MARKER = `${MARKER_PREFIX}NO_NVIDIA_SMI__`;
+const FIRST_QUERY_RC_PREFIX = `${MARKER_PREFIX}FIRST_QUERY_RC__=`;
+const GPU_BEGIN_MARKER = `${MARKER_PREFIX}GPU_BEGIN__`;
+const GPU_END_MARKER = `${MARKER_PREFIX}GPU_END__`;
+const PROCS_BEGIN_MARKER = `${MARKER_PREFIX}PROCS_BEGIN__`;
+const PROCS_END_MARKER = `${MARKER_PREFIX}PROCS_END__`;
+const UUIDS_BEGIN_MARKER = `${MARKER_PREFIX}UUIDS_BEGIN__`;
+const UUIDS_END_MARKER = `${MARKER_PREFIX}UUIDS_END__`;
+
+/**
+ * POSIX shell one-liner that records remote nvidia-smi state behind explicit
+ * markers and always exits 0. A non-zero SSH exit can therefore only mean SSH
+ * failed.
+ *
+ * GPU output:       index, name, util%, mem_used MiB, mem_total MiB, temp °C
+ * Process output:   pid, process_name, used_memory (MiB), gpu_uuid
+ * UUID map output:  index, uuid
+ *
+ * Keep this script free of single quotes and doubled backslashes: it is passed
+ * through the remote login shell inside single quotes, and fish interprets
+ * \' and \\ inside single quotes differently from POSIX shells and csh/tcsh.
+ */
+const REMOTE_SCRIPT = [
+  `command -v nvidia-smi >/dev/null 2>&1 || { printf "${NO_NVIDIA_SMI_MARKER}\\n"; exit 0; };`,
+  `gpu_rc=0; gpu_out=$(${GPU_INFO_QUERY} 2>&1) || gpu_rc=$?;`,
+  `printf "${FIRST_QUERY_RC_PREFIX}%s\\n" "$gpu_rc";`,
+  `printf "${GPU_BEGIN_MARKER}\\n%s\\n${GPU_END_MARKER}\\n" "$gpu_out";`,
+  `if [ "$gpu_rc" -ne 0 ]; then exit 0; fi;`,
+  `printf "${PROCS_BEGIN_MARKER}\\n";`,
+  "nvidia-smi --query-compute-apps=pid,process_name,used_memory,gpu_uuid --format=csv,noheader,nounits 2>/dev/null || true;",
+  `printf "\\n${PROCS_END_MARKER}\\n";`,
+  `printf "${UUIDS_BEGIN_MARKER}\\n";`,
+  "nvidia-smi --query-gpu=index,uuid --format=csv,noheader 2>/dev/null || true;",
+  `printf "\\n${UUIDS_END_MARKER}\\n";`,
+  "exit 0",
+].join(' ');
+
+/**
+ * Invoke the script through POSIX sh so remote login shells such as fish and
+ * csh/tcsh never parse the script syntax directly.
+ */
+export const REMOTE_CMD = `sh -c '${REMOTE_SCRIPT}'`;
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -73,23 +104,7 @@ function fetchWithKey(config: SshHostConfig, timeout: number): Promise<FetchResu
 
     child.on('close', (code) => {
       clearTimeout(timer);
-
-      if (code !== 0) {
-        resolve({ gpus: [], error: prettifySSHError(stderr, code) });
-        return;
-      }
-
-      if (!stdout.includes('__PROCS__')) {
-        // Connected but nvidia-smi not found or not a GPU host
-        resolve({ gpus: [], noGpu: true });
-        return;
-      }
-
-      try {
-        resolve({ gpus: parseOutput(stdout) });
-      } catch (e) {
-        resolve({ gpus: [], error: `Parse error: ${e}` });
-      }
+      resolve(parseRemoteResult(stdout, stderr, code));
     });
 
     child.on('error', (err) => {
@@ -135,24 +150,16 @@ async function fetchWithPassword(
 
         let stdout = '';
         let stderr = '';
+        let exitCode: number | null = null;
 
         stream.on('data', (d: Buffer) => { stdout += d.toString(); });
         stream.stderr.on('data', (d: Buffer) => { stderr += d.toString(); });
+        stream.on('exit', (code: number | null) => { exitCode = code; });
 
         stream.on('close', () => {
           clearTimeout(timer);
           conn.end();
-
-          if (!stdout.includes('__PROCS__')) {
-            resolve({ gpus: [], noGpu: true });
-            return;
-          }
-
-          try {
-            resolve({ gpus: parseOutput(stdout) });
-          } catch (e) {
-            resolve({ gpus: [], error: `Parse error: ${e}` });
-          }
+          resolve(parseRemoteResult(stdout, stderr, exitCode));
         });
       });
     });
@@ -180,10 +187,58 @@ async function fetchWithPassword(
 // Output parser
 // ---------------------------------------------------------------------------
 
-function parseOutput(raw: string): GpuInfo[] {
-  const [gpuSection = '', rest = ''] = raw.split('__PROCS__');
-  const [procsSection = '', uuidSection = ''] = rest.split('__UUIDS__');
+export function parseRemoteResult(stdout: string, stderr: string, exitCode: number | null): FetchResult {
+  const parsed = parseMarkedOutput(stdout);
+  if (parsed) { return parsed; }
 
+  if (exitCode !== null && exitCode !== 0) {
+    return { gpus: [], error: prettifySSHError(stderr, exitCode) };
+  }
+  if (stderr.trim()) {
+    return { gpus: [], error: prettifySSHError(stderr, exitCode ?? 1) };
+  }
+  return { gpus: [], error: 'Unexpected response from remote GPU command' };
+}
+
+function parseMarkedOutput(raw: string): FetchResult | undefined {
+  const normalized = raw.replace(/\r\n/g, '\n');
+  if (!normalized.includes(MARKER_PREFIX)) { return undefined; }
+
+  const lines = normalized.split('\n');
+  if (lines.some(line => line.trim() === NO_NVIDIA_SMI_MARKER)) {
+    return { gpus: [], noGpu: true };
+  }
+
+  const rcLine = lines.find(line => line.trim().startsWith(FIRST_QUERY_RC_PREFIX));
+  if (!rcLine) { return undefined; }
+
+  const firstQueryCode = Number.parseInt(rcLine.trim().slice(FIRST_QUERY_RC_PREFIX.length), 10);
+  const gpuSection = extractMarkedSection(lines, GPU_BEGIN_MARKER, GPU_END_MARKER);
+  if (Number.isNaN(firstQueryCode) || gpuSection === undefined) { return undefined; }
+
+  if (firstQueryCode === 6 || firstQueryCode === 127 || /no devices were found/i.test(gpuSection)) {
+    return { gpus: [], noGpu: true };
+  }
+  if (firstQueryCode !== 0) {
+    return { gpus: [], error: prettifyNvidiaSmiError(gpuSection, firstQueryCode) };
+  }
+
+  const procsSection = extractMarkedSection(lines, PROCS_BEGIN_MARKER, PROCS_END_MARKER);
+  const uuidSection = extractMarkedSection(lines, UUIDS_BEGIN_MARKER, UUIDS_END_MARKER);
+  if (procsSection === undefined || uuidSection === undefined) { return undefined; }
+
+  return { gpus: parseOutput(gpuSection, procsSection, uuidSection) };
+}
+
+function extractMarkedSection(lines: string[], begin: string, end: string): string | undefined {
+  const start = lines.findIndex(line => line.trim() === begin);
+  if (start === -1) { return undefined; }
+  const stop = lines.findIndex((line, index) => index > start && line.trim() === end);
+  if (stop === -1) { return undefined; }
+  return lines.slice(start + 1, stop).join('\n');
+}
+
+function parseOutput(gpuSection: string, procsSection: string, uuidSection: string): GpuInfo[] {
   // ---- GPU rows ----
   const gpus: GpuInfo[] = [];
   for (const line of gpuSection.trim().split('\n')) {
@@ -251,4 +306,9 @@ function prettifySSHError(stderr: string, code: number | null): string {
   if (s.includes('host key verification'))     { return 'Host key mismatch'; }
   if (stderr.trim())                           { return stderr.trim().split('\n')[0]; }
   return `SSH exited with code ${code}`;
+}
+
+function prettifyNvidiaSmiError(output: string, code: number): string {
+  const message = output.trim().replace(/\s+/g, ' ');
+  return message ? `nvidia-smi: ${message}` : `nvidia-smi exited with code ${code}`;
 }

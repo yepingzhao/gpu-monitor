@@ -3,7 +3,7 @@ const $ = id => document.getElementById(id);
 const api = window.monitor;
 const collapsedServers = new Set();
 const expandedGpus = new Set();
-const labels = { idle: '等待刷新', loading: '刷新中…', online: '在线', 'no-gpu': '无 nvidia-smi', 'needs-auth': '点击输入密码', error: '连接失败' };
+const labels = { idle: '等待刷新', loading: '刷新中…', online: '在线', 'no-gpu': '无 GPU', 'needs-auth': '点击输入密码', error: '连接失败' };
 const paths = {
   refresh: 'M13 4A6 6 0 1 0 14 10M13 1v4H9',
   settings: 'M6 1h4l.5 2 2 .8L14 3l2 3-1.5 1.5v2L16 11l-2 3-1.5-.8-2 .8L10 16H6l-.5-2-2-.8L2 14l-2-3 1.5-1.5v-2L0 6l2-3 1.5.8 2-.8L6 1M11 8.5a3 3 0 1 0-6 0 3 3 0 0 0 6 0',
@@ -152,7 +152,7 @@ function render() {
   const { statuses, settings } = state;
   $('refresh').disabled = state.refreshing;
   $('refresh').classList.toggle('refreshing', state.refreshing);
-  const online = statuses.filter(s => s.kind === 'online');
+  const online = statuses.filter(s => s.kind === 'online' || (s.kind === 'loading' && s.gpus.length > 0));
   $('overview').textContent = `${online.length}/${statuses.length} 台在线 · ${online.reduce((n, s) => n + s.gpus.length, 0)} GPU`;
   $('interval').textContent = `每 ${settings.refreshInterval} 秒刷新`;
   $('error').textContent = state.error || ''; $('error').hidden = !state.error;

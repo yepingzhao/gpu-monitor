@@ -20,7 +20,7 @@
     <p id="error" class="error" role="alert" hidden></p>
     <div id="servers" aria-label="服务器列表"></div>
   </main>
-  <footer><span id="overview" role="status">正在读取服务器…</span><span id="interval"></span><span title="关闭主窗口后继续监控。单击托盘图标快速查看，双击或右键菜单打开主窗口。">后台托盘运行</span></footer>
+  <footer><span id="overview" role="status">正在读取服务器…</span><span id="interval"></span><span title="最小化保留任务栏入口，关闭窗口收起到托盘，后台继续监控。退出程序请使用托盘菜单中的“退出”。">后台托盘运行</span></footer>
   <dialog id="settings-dialog" aria-labelledby="settings-title">
     <form id="settings-form">
       <h2 id="settings-title">监控设置</h2>
@@ -44,7 +44,7 @@
       <h2 id="password-title">SSH 密码</h2>
       <p id="password-host"></p>
       <label>密码<input id="password" type="password" autocomplete="current-password" required></label>
-      <p class="muted">密码通过 Windows 系统加密后保存在当前用户的应用数据目录。</p>
+      <p class="muted">密码通过系统安全存储（Windows DPAPI / Linux Secret Service）加密后保存在当前用户的应用数据目录。</p>
       <p id="password-error" class="error" role="alert"></p>
       <div class="actions"><button type="button" data-close="password-dialog">取消</button><button type="submit" class="primary">保存并连接</button></div>
     </form>

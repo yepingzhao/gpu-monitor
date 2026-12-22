@@ -2,8 +2,17 @@
   "name": "gpu-monitor-desktop",
   "productName": "GPU Monitor",
   "version": "0.1.0",
-  "description": "SSH GPU monitor for the Windows system tray",
-  "author": "yepingzhao",
+  "description": "SSH GPU monitor for the Windows and Linux system tray",
+  "homepage": "https://github.com/yepingzhao/gpu-monitor",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/yepingzhao/gpu-monitor.git"
+  },
+  "desktopName": "io.github.yepingzhao.gpu-monitor.desktop",
+  "author": {
+    "name": "yepingzhao",
+    "email": "yepingzhao@users.noreply.github.com"
+  },
   "license": "MIT",
   "main": "build/desktop/main.js",
   "scripts": {
@@ -12,7 +21,11 @@
     "test": "npm run compile && node test/run.cjs",
     "dist": "npm run compile && electron-builder --win nsis",
     "dist:portable": "npm run compile && electron-builder --win portable",
-    "pack": "npm run compile && electron-builder --win --dir"
+    "pack": "npm run compile && electron-builder --win --dir",
+    "dist:linux": "npm run compile && electron-builder --linux AppImage deb",
+    "dist:appimage": "npm run compile && electron-builder --linux AppImage",
+    "dist:deb": "npm run compile && electron-builder --linux deb",
+    "pack:linux": "npm run compile && electron-builder --linux --dir"
   },
   "dependencies": { "ssh2": "^1.16.0" },
   "devDependencies": {
@@ -28,6 +41,14 @@
     "files": ["build/**/*", "ui/**/*", "assets/**/*", "package.json"],
     "npmRebuild": false,
     "win": { "target": "nsis", "icon": "assets/icon.ico", "signExecutable": false },
+    "linux": {
+      "target": ["AppImage", "deb"],
+      "category": "Utility",
+      "icon": "assets/icons",
+      "executableName": "gpu-monitor",
+      "syncDesktopName": true,
+      "maintainer": "yepingzhao <yepingzhao@users.noreply.github.com>"
+    },
     "nsis": {
       "oneClick": false,
       "perMachine": false,

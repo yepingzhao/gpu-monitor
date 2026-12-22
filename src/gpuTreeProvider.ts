@@ -66,8 +66,8 @@ export class ServerItem extends vscode.TreeItem {
 
       case 'no-gpu':
         this.iconPath = new vscode.ThemeIcon('question');
-        this.description = 'no nvidia-smi';
-        this.tooltip = `${config.host} — connected but nvidia-smi not found`;
+        this.description = 'no GPU';
+        this.tooltip = `${config.host} — connected but no GPU available`;
         break;
 
       case 'online': {
@@ -203,6 +203,16 @@ export class GpuMonitorTreeProvider implements vscode.TreeDataProvider<AnyItem> 
     this._onChange.fire();
   }
 
+  getServerStatus(host: string): ServerStatus | undefined {
+    return this._map.get(host);
+  }
+
+  getStatuses(): ServerStatus[] {
+    return this._order
+      .map(host => this._map.get(host))
+      .filter((status): status is ServerStatus => status !== undefined);
+  }
+
   // ----- TreeDataProvider -----
 
   getTreeItem(el: AnyItem): vscode.TreeItem {
@@ -226,7 +236,7 @@ export class GpuMonitorTreeProvider implements vscode.TreeDataProvider<AnyItem> 
       const { kind, gpus, error } = el.status;
       if (kind === 'loading')    { return [new MessageItem('Connecting…', 'loading~spin')]; }
       if (kind === 'error')      { return [new MessageItem(error ?? 'Connection failed', 'error')]; }
-      if (kind === 'no-gpu')     { return [new MessageItem('nvidia-smi not available on this host')]; }
+      if (kind === 'no-gpu')     { return [new MessageItem('No GPU available on this host')]; }
       if (kind === 'needs-auth') { return []; }
       if (kind === 'idle')       { return []; }
       if (gpus.length === 0) { return [new MessageItem('No GPUs reported by nvidia-smi')]; }

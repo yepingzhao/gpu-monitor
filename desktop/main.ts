@@ -8,6 +8,8 @@ import { parseSshConfig } from '../src/sshConfigParser';
 import { ServerStatus, SshHostConfig } from '../src/types';
 import { trayWindowBounds } from './trayPlacement';
 
+const isLinux = process.platform === 'linux';
+
 interface Settings {
   refreshInterval: number;
   connectionTimeout: number;
@@ -25,13 +27,21 @@ let trayWindow: BrowserWindow;
 let tray: Tray;
 let quitting = false;
 let timer: ReturnType<typeof setInterval>;
-let activeRefresh: Promise<void> | undefined;
 let configPath: string;
 let settingsPath: string;
 const uiPath = path.join(__dirname, '../../ui/index.html');
 const trayUiPath = path.join(__dirname, '../../ui/tray.html');
 const iconPath = path.join(__dirname, '../../assets/icon.png');
 app.setName('gpu-monitor-desktop');
+
+interface ActiveHostRefresh {
+  configKey: string;
+  silent: boolean;
+  status: ServerStatus;
+  promise: Promise<void>;
+}
+
+const activeRefreshes = new Map<string, ActiveHostRefresh>();
 
 async function readFile(file: string): Promise<Buffer | undefined> {
   try { return await fs.readFile(file); }
@@ -67,8 +77,33 @@ const secrets: SecretStore = {
   async delete(key) { await fs.rm(secretPath(key), { force: true }); },
 };
 
+async function ensurePasswordStorage(): Promise<void> {
+  if (!(await safeStorage.isAsyncEncryptionAvailable())) {
+    throw new Error(isLinux
+      ? '系统密钥环不可用，无法安全保存密码。请启动 GNOME Keyring 或 KWallet 后重试。'
+      : '系统密码加密不可用，无法保存密码。');
+  }
+  if (isLinux && safeStorage.getSelectedStorageBackend() === 'basic_text') {
+    throw new Error('系统密钥环不可用（当前为 basic_text），无法安全保存密码。请启动 GNOME Keyring 或 KWallet 后重试。');
+  }
+}
+
+function configKey(config: SshHostConfig): string {
+  return JSON.stringify([
+    config.host, config.hostname, config.user, config.port,
+    config.identityFile ?? '', config.proxyJump ?? '', config.usePassword,
+  ]);
+}
+
+function isVisibleRefresh(): boolean {
+  for (const active of activeRefreshes.values()) {
+    if (!active.silent) { return true; }
+  }
+  return false;
+}
+
 function snapshot() {
-  return { settings, statuses, hosts, error, configPath, refreshing: !!activeRefresh };
+  return { settings, statuses, hosts, error, configPath, refreshing: isVisibleRefresh() };
 }
 
 function publish() {
@@ -76,62 +111,127 @@ function publish() {
   for (const target of [mainWindow, trayWindow]) {
     if (!target.isDestroyed()) { target.webContents.send('monitor:state', snapshot()); }
   }
-  const online = statuses.filter(s => s.kind === 'online');
+  const online = statuses.filter(s => s.kind === 'online' || (s.kind === 'loading' && s.gpus.length > 0));
   tray.setToolTip(`GPU Monitor · ${online.length}/${statuses.length} 台在线 · ${online.reduce((n, s) => n + s.gpus.length, 0)} GPU`);
 }
 
-async function refreshOne(status: ServerStatus) {
-  status.kind = 'loading';
-  publish();
-  try {
-    const result = await fetchGpuInfo(status.config, secrets, settings.connectionTimeout);
-    status.gpus = result.gpus;
-    status.error = result.error;
-    status.kind = result.needsAuth ? 'needs-auth' : result.error ? 'error'
-      : result.noGpu || result.gpus.length === 0 ? 'no-gpu' : 'online';
-  } catch (e) {
-    status.kind = 'error';
-    status.error = String(e);
+function startHostRefresh(status: ServerStatus, silent: boolean): ActiveHostRefresh {
+  const host = status.config.host;
+  const hostConfigKey = configKey(status.config);
+  const existing = activeRefreshes.get(host);
+  if (existing && existing.status === status && existing.configKey === hostConfigKey) {
+    if (!silent && existing.silent) {
+      existing.silent = false;
+      status.kind = 'loading';
+    }
+    return existing;
   }
-  status.lastUpdated = new Date();
-  publish();
+  if (existing) {
+    if (!existing.silent) { silent = false; }
+    activeRefreshes.delete(host);
+  }
+
+  if (!silent || status.kind === 'idle') { status.kind = 'loading'; }
+  const entry: ActiveHostRefresh = {
+    configKey: hostConfigKey,
+    silent,
+    status,
+    promise: Promise.resolve(),
+  };
+  activeRefreshes.set(host, entry);
+  entry.promise = (async () => {
+    try {
+      const result = await fetchGpuInfo(status.config, secrets, settings.connectionTimeout);
+      if (activeRefreshes.get(host) !== entry || !statuses.includes(status)) { return; }
+      status.gpus = result.gpus;
+      status.error = result.error;
+      status.kind = result.needsAuth ? 'needs-auth' : result.error ? 'error'
+        : result.noGpu || result.gpus.length === 0 ? 'no-gpu' : 'online';
+    } catch (e) {
+      if (activeRefreshes.get(host) !== entry || !statuses.includes(status)) { return; }
+      status.kind = 'error';
+      status.error = String(e);
+    }
+    status.lastUpdated = new Date();
+  })().finally(() => {
+    if (activeRefreshes.get(host) === entry) {
+      activeRefreshes.delete(host);
+      publish();
+    }
+  });
+  return entry;
 }
 
-async function refresh() {
+async function refreshAll(silent = false, settingsChanged = false) {
+  const beforeSignature = statuses
+    .map(s => `${s.config.host}\0${configKey(s.config)}\0${s.kind}`).join('\n');
+  const beforeError = error;
   try {
     hosts = parseSshConfig(configPath);
     const previous = new Map(statuses.map(s => [s.config.host, s]));
-    statuses = hosts.filter(c => settings.servers.length
-      ? settings.servers.includes(c.host) : !settings.excludedServers.includes(c.host))
-      .map(config => ({ ...previous.get(config.host), config, kind: 'loading',
-        gpus: previous.get(config.host)?.gpus ?? [] }));
+    const nextStatuses: ServerStatus[] = hosts
+      .filter(c => settings.servers.length
+        ? settings.servers.includes(c.host) : !settings.excludedServers.includes(c.host))
+      .map((config): ServerStatus => {
+        const existing = previous.get(config.host);
+        if (existing) {
+          existing.config = config;
+          return existing;
+        }
+        return { config, kind: 'idle', gpus: [] };
+      });
+    statuses = nextStatuses;
+    const currentHosts = new Set(statuses.map(s => s.config.host));
+    for (const host of [...activeRefreshes.keys()]) {
+      if (!currentHosts.has(host)) { activeRefreshes.delete(host); }
+    }
+    const entries = statuses.map(status => startHostRefresh(status, silent));
     error = undefined;
-    await Promise.all(statuses.map(refreshOne));
-  } catch (e) { error = `无法读取 SSH 配置：${String(e)}`; }
+    const afterSignature = statuses
+      .map(s => `${s.config.host}\0${configKey(s.config)}\0${s.kind}`).join('\n');
+    if (!silent || settingsChanged || beforeSignature !== afterSignature || beforeError !== error) { publish(); }
+    await Promise.all(entries.map(entry => entry.promise));
+  } catch (e) {
+    error = `无法读取 SSH 配置：${String(e)}`;
+    publish();
+  }
 }
 
 async function refreshServer(host: unknown) {
-  while (activeRefresh) { await activeRefresh; }
   const status = statuses.find(s => s.config.host === host);
   if (!status) { throw new Error('未知服务器。'); }
-  activeRefresh = Promise.resolve().then(() => refreshOne(status))
-    .finally(() => { activeRefresh = undefined; publish(); });
-  return activeRefresh;
+  const entry = startHostRefresh(status, false);
+  publish();
+  return entry.promise;
 }
 
-function refreshAll(): Promise<void> {
-  if (!activeRefresh) {
-    activeRefresh = Promise.resolve().then(refresh).finally(() => {
-      activeRefresh = undefined;
-      publish();
-    });
+let settingsRevision = 0;
+
+async function reloadSettings() {
+  const revision = ++settingsRevision;
+  let next: Settings;
+  try {
+    const stored = await readFile(settingsPath);
+    if (!stored) { return; }
+    next = validateSettings(JSON.parse(stored.toString('utf8')));
+  } catch (reason) {
+    console.warn('无法重新加载 settings.json，继续使用原配置。', reason);
+    return;
   }
-  return activeRefresh;
+  if (quitting || revision !== settingsRevision || JSON.stringify(next) === JSON.stringify(settings)) { return; }
+  const intervalChanged = next.refreshInterval !== settings.refreshInterval;
+  settings = next;
+  if (intervalChanged) { resetTimer(); }
+  await refreshAll(true, true);
+}
+
+async function waitForActiveRefreshes() {
+  await Promise.all([...activeRefreshes.values()].map(entry => entry.promise));
 }
 
 function resetTimer() {
   clearInterval(timer);
-  timer = setInterval(() => { void refreshAll(); }, settings.refreshInterval * 1000);
+  timer = setInterval(() => { void refreshAll(true); }, settings.refreshInterval * 1000);
 }
 
 function showMainWindow() {
@@ -141,9 +241,17 @@ function showMainWindow() {
   mainWindow.focus();
 }
 
-function showTrayWindow() {
-  let anchor = tray.getBounds();
-  if (!anchor.width || !anchor.height) {
+function showTrayWindow(bounds?: Electron.Rectangle) {
+  let anchor = bounds;
+  if ((!anchor?.width || !anchor?.height) && !isLinux) {
+    try {
+      const trayBounds = tray.getBounds();
+      if (trayBounds.width && trayBounds.height) { anchor = trayBounds; }
+    } catch {
+      anchor = undefined;
+    }
+  }
+  if (!anchor?.width || !anchor?.height) {
     anchor = { ...screen.getCursorScreenPoint(), width: 0, height: 0 };
   }
   const area = screen.getDisplayNearestPoint({ x: anchor.x, y: anchor.y }).workArea;
@@ -166,7 +274,7 @@ function registerIpc() {
     });
   };
   handle('state', snapshot, true);
-  handle('refresh', refreshAll, true);
+  handle('refresh', () => refreshAll(false), true);
   handle('hide-tray', () => trayWindow.hide(), true);
   handle('show-main', (section: unknown) => {
     if (section !== undefined && section !== 'settings') { throw new Error('未知主窗口入口。'); }
@@ -195,21 +303,20 @@ function registerIpc() {
   });
   handle('settings', async (value: unknown) => {
     const next = validateSettings(value);
+    await waitForActiveRefreshes();
     await fs.writeFile(settingsPath, JSON.stringify(next, null, 2));
-    await activeRefresh;
+    settingsRevision++;
     settings = next;
     resetTimer();
-    await refreshAll();
+    await refreshAll(false);
   });
   handle('password', async (host: unknown, password: unknown) => {
     const status = statuses.find(s => s.config.host === host && s.config.usePassword);
     if (!status || typeof password !== 'string' || password.length === 0) {
       throw new Error('请选择密码认证服务器并输入密码。');
     }
-    if (!(await safeStorage.isAsyncEncryptionAvailable())) {
-      throw new Error('Windows 密码加密不可用，无法保存密码。');
-    }
-    await activeRefresh;
+    await ensurePasswordStorage();
+    await waitForActiveRefreshes();
     const file = secretPath(`gpu-monitor.pwd.${host}`);
     await fs.mkdir(path.dirname(file), { recursive: true });
     await fs.writeFile(file, await safeStorage.encryptStringAsync(password));
@@ -219,7 +326,7 @@ function registerIpc() {
     if (typeof host !== 'string' || !statuses.some(s => s.config.host === host)) {
       throw new Error('未知服务器。');
     }
-    await activeRefresh;
+    await waitForActiveRefreshes();
     await secrets.delete(`gpu-monitor.pwd.${host}`);
     await refreshServer(host);
   });
@@ -233,11 +340,14 @@ if (!app.requestSingleInstanceLock()) {
     quitting = true;
     clearInterval(timer);
     if (configPath) { unwatchFile(configPath); }
+    if (settingsPath) { unwatchFile(settingsPath); }
   });
   // Windows shutdown must close normally instead of returning to the tray.
   app.on('window-all-closed', () => app.quit());
   app.whenReady().then(async () => {
-    app.setAppUserModelId('io.github.yepingzhao.gpu-monitor');
+    if (process.platform === 'win32') {
+      app.setAppUserModelId('io.github.yepingzhao.gpu-monitor');
+    }
     configPath = path.join(app.getPath('home'), '.ssh', 'config');
     settingsPath = path.join(app.getPath('userData'), 'settings.json');
     await fs.mkdir(app.getPath('userData'), { recursive: true });
@@ -268,27 +378,30 @@ if (!app.requestSingleInstanceLock()) {
     trayWindow.on('close', event => {
       if (!quitting) { event.preventDefault(); trayWindow.hide(); }
     });
-    mainWindow.on('minimize', () => mainWindow.hide());
     mainWindow.on('close', event => {
       if (!quitting) { event.preventDefault(); mainWindow.hide(); }
     });
     const icon = nativeImage.createFromPath(iconPath);
     if (icon.isEmpty()) { throw new Error('Tray icon could not be loaded'); }
-    tray = new Tray(icon.resize({ width: 32, height: 32 }));
+    const traySize = isLinux ? 22 : 32;
+    tray = new Tray(icon.resize({ width: traySize, height: traySize }));
     tray.setContextMenu(Menu.buildFromTemplate([
+      { label: '快速查看', click: () => showTrayWindow() },
       { label: '打开主窗口', click: showMainWindow },
-      { label: '立即刷新', click: () => { void refreshAll(); } },
+      { label: '立即刷新', click: () => { void refreshAll(false); } },
       { type: 'separator' },
       { label: '退出', click: () => app.quit() },
     ]));
-    tray.on('click', showTrayWindow);
+    tray.on('click', (_event, bounds) => showTrayWindow(bounds));
     tray.on('double-click', showMainWindow);
     registerIpc();
     await Promise.all([mainWindow.loadFile(uiPath), trayWindow.loadFile(trayUiPath)]);
     if (!process.argv.includes('--hidden')) { showMainWindow(); }
-    watchFile(configPath, { interval: 2000 }, () => { void refreshAll(); });
+    watchFile(configPath, { interval: 2000 }, () => { void refreshAll(true); });
+    watchFile(settingsPath, { interval: 1000 }, () => { void reloadSettings(); });
     resetTimer();
-    await refreshAll();
+    void reloadSettings();
+    await refreshAll(false);
   }).catch(e => {
     dialog.showErrorBox('GPU Monitor 启动失败', String(e));
     app.quit();

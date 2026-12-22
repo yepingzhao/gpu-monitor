@@ -8,6 +8,19 @@ import { GpuMonitorTreeProvider, ServerItem } from './gpuTreeProvider';
 import { SettingsPanel } from './settingsPanel';
 import { SshHostConfig, ServerStatus } from './types';
 
+interface ActiveHostRefresh {
+  configKey: string;
+  silent: boolean;
+  promise: Promise<void>;
+}
+
+function configKey(config: SshHostConfig): string {
+  return JSON.stringify([
+    config.host, config.hostname, config.user, config.port,
+    config.identityFile ?? '', config.proxyJump ?? '', config.usePassword,
+  ]);
+}
+
 // ---------------------------------------------------------------------------
 // Extension entry point
 // ---------------------------------------------------------------------------
@@ -23,7 +36,7 @@ export function activate(context: vscode.ExtensionContext) {
   // ---- State ----
   let servers: SshHostConfig[] = [];
   let refreshTimer: ReturnType<typeof setInterval> | undefined;
-  let activeRefresh: Promise<void> | undefined;
+  const activeRefreshes = new Map<string, ActiveHostRefresh>();
 
   // ---- Helpers ----
 
@@ -43,50 +56,90 @@ export function activate(context: vscode.ExtensionContext) {
     return all;
   }
 
-  async function refreshOne(config: SshHostConfig): Promise<void> {
-    provider.updateServer({ config, kind: 'loading', gpus: [] });
-
-    let result;
-    try {
-      result = await fetchGpuInfo(config, context.secrets);
-    } catch (e) {
-      result = { gpus: [], error: String(e) };
-    }
-
-    let kind: ServerStatus['kind'];
-    if (result.needsAuth)  { kind = 'needs-auth'; }
-    else if (result.error) { kind = 'error'; }
-    else if (result.noGpu) { kind = 'no-gpu'; }
-    else                   { kind = 'online'; }
-
-    provider.updateServer({
-      config,
-      kind,
-      gpus: result.gpus,
-      error: result.error,
-      lastUpdated: new Date(),
-    });
+  function showLoading(config: SshHostConfig) {
+    const current = provider.getServerStatus(config.host);
+    if (current?.kind === 'loading') { return; }
+    provider.updateServer(current
+      ? { ...current, config, kind: 'loading' }
+      : { config, kind: 'loading', gpus: [] });
   }
 
-  async function refreshAll(): Promise<void> {
-    if (activeRefresh) { return; }
-    activeRefresh = Promise.all(servers.map(s => refreshOne(s))).then(() => {
-      activeRefresh = undefined;
+  function refreshOne(config: SshHostConfig, silent = false): Promise<void> {
+    const host = config.host;
+    const hostConfigKey = configKey(config);
+    const active = activeRefreshes.get(host);
+    if (active && active.configKey === hostConfigKey) {
+      if (!silent && active.silent) {
+        active.silent = false;
+        showLoading(config);
+      }
+      return active.promise;
+    }
+    if (active) { activeRefreshes.delete(host); }
+
+    const current = provider.getServerStatus(host);
+    if (!silent || !current || current.kind === 'idle') { showLoading(config); }
+
+    const entry: ActiveHostRefresh = {
+      configKey: hostConfigKey,
+      silent,
+      promise: Promise.resolve(),
+    };
+    activeRefreshes.set(host, entry);
+    entry.promise = (async () => {
+      let result;
+      try {
+        result = await fetchGpuInfo(config, context.secrets);
+      } catch (e) {
+        result = { gpus: [], error: String(e) };
+      }
+
+      if (activeRefreshes.get(host) !== entry || !provider.getServerStatus(host)) { return; }
+
+      let kind: ServerStatus['kind'];
+      if (result.needsAuth)  { kind = 'needs-auth'; }
+      else if (result.error) { kind = 'error'; }
+      else if (result.noGpu) { kind = 'no-gpu'; }
+      else                   { kind = 'online'; }
+
+      provider.updateServer({
+        config,
+        kind,
+        gpus: result.gpus,
+        error: result.error,
+        lastUpdated: new Date(),
+      });
+    })().finally(() => {
+      if (activeRefreshes.get(host) === entry) { activeRefreshes.delete(host); }
     });
-    return activeRefresh;
+    return entry.promise;
+  }
+
+  async function refreshAll(silent = false): Promise<void> {
+    await Promise.all(servers.map(s => refreshOne(s, silent)));
   }
 
   function resetAutoRefresh() {
     if (refreshTimer) { clearInterval(refreshTimer); }
     const intervalMs =
       (vscode.workspace.getConfiguration('gpuMonitor').get<number>('refreshInterval') ?? 30) * 1000;
-    refreshTimer = setInterval(() => { refreshAll(); }, intervalMs);
+    refreshTimer = setInterval(() => { void refreshAll(true); }, intervalMs);
   }
 
-  function reinitialize() {
+  function reinitialize(silent = false) {
+    const previous = new Map(provider.getStatuses().map(status => [status.config.host, status]));
     servers = loadServers();
-    provider.setServers(servers.map(config => ({ config, kind: 'idle', gpus: [] })));
-    refreshAll();
+    const configured = new Map(servers.map(config => [config.host, config]));
+    for (const [host, active] of activeRefreshes) {
+      const config = configured.get(host);
+      if (!config || active.configKey !== configKey(config)) { activeRefreshes.delete(host); }
+    }
+    provider.setServers(servers.map((config): ServerStatus => {
+      const existing = previous.get(config.host);
+      if (existing) { return { ...existing, config, kind: silent ? existing.kind : 'loading' }; }
+      return { config, kind: 'loading', gpus: [] };
+    }));
+    void refreshAll(silent);
     resetAutoRefresh();
   }
 
@@ -98,26 +151,26 @@ export function activate(context: vscode.ExtensionContext) {
   try {
     fsWatcher = fs.watch(sshConfigPath, () => {
       if (debounce) { clearTimeout(debounce); }
-      debounce = setTimeout(() => reinitialize(), 600);
+      debounce = setTimeout(() => reinitialize(true), 600);
     });
   } catch {
     // SSH config doesn't exist yet — no-op
   }
 
   // ---- Boot ----
-  reinitialize();
+  reinitialize(false);
 
   // ---- Commands ----
   context.subscriptions.push(
     treeView,
 
     vscode.commands.registerCommand('gpuMonitor.refresh', () => {
-      refreshAll();
+      return refreshAll(false);
     }),
 
     vscode.commands.registerCommand('gpuMonitor.refreshServer', (item: ServerItem) => {
       if (item?.status?.config) {
-        refreshOne(item.status.config);
+        return refreshOne(item.status.config, false);
       }
     }),
 
@@ -126,7 +179,7 @@ export function activate(context: vscode.ExtensionContext) {
       if (!item?.status?.config) { return; }
       const ok = await promptPassword(item.status.config, context.secrets);
       if (ok) {
-        refreshOne(item.status.config);
+        return refreshOne(item.status.config, false);
       }
     }),
 
@@ -134,6 +187,7 @@ export function activate(context: vscode.ExtensionContext) {
       if (!item?.status?.config) { return; }
       const host = item.status.config.host;
       await context.secrets.delete(`gpu-monitor.pwd.${host}`);
+      activeRefreshes.delete(host);
       // Reset server to needs-auth state
       provider.updateServer({ config: item.status.config, kind: 'needs-auth', gpus: [] });
       vscode.window.showInformationMessage(`GPU Monitor: Cleared saved password for "${host}".`);
@@ -145,7 +199,7 @@ export function activate(context: vscode.ExtensionContext) {
 
     vscode.workspace.onDidChangeConfiguration(e => {
       if (e.affectsConfiguration('gpuMonitor')) {
-        reinitialize();
+        reinitialize(false);
       }
     }),
 
