@@ -77,13 +77,15 @@ dialog label { display: grid; gap: 8px; }
 .settings-servers-title { display: flex; align-items: center; justify-content: space-between; }
 .settings-servers-title button { margin-left: 8px; font-size: 12px; }
 .settings-servers { max-height: 260px; overflow: auto; border: 1px solid var(--line); }
-label.settings-server { display: flex; align-items: center; gap: 12px; min-height: 36px; padding: 4px 12px; border-bottom: 1px solid var(--line); cursor: pointer; }
+.settings-server { display: flex; align-items: center; gap: 12px; min-height: 36px; padding: 4px 12px; border-bottom: 1px solid var(--line); }
+.settings-server label { display: flex; align-items: center; gap: 12px; flex: 1; min-width: 0; cursor: pointer; }
 .settings-server:last-child { border-bottom: 0; }
 .settings-server:hover { background: var(--hover); }
 .settings-host { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .settings-address { color: var(--muted); font-size: 11px; overflow-wrap: anywhere; max-width: 45%; }
 .settings-server:has(input:not(:checked)) .settings-host, .settings-server:has(input:not(:checked)) .settings-address { opacity: .5; }
-.auth { font-size: 11px; color: var(--muted); }
+.auth { font: inherit; font-size: 12px; padding: 4px 6px; border: 1px solid #555; border-radius: var(--radius); background: #313131; color: var(--text); }
+#keyring-hint { margin-top: -12px; }
 code { overflow-wrap: anywhere; font-size: 11px; color: var(--muted); }
 .actions { justify-content: flex-end; gap: 8px; }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }

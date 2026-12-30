@@ -1,3 +1,6 @@
+export type AuthMethod = 'key' | 'password' | 'keyring';
+export type AuthMethods = Record<string, AuthMethod>;
+
 export interface SshHostConfig {
   host: string;           // SSH config alias (e.g. "Lu-A6000")
   hostname: string;       // actual IP or hostname
@@ -5,7 +8,8 @@ export interface SshHostConfig {
   port: number;
   identityFile?: string;
   proxyJump?: string;
-  usePassword: boolean;   // PreferredAuthentications includes "password"
+  usePassword: boolean;   // password inferred from PreferredAuthentications
+  authMethod?: AuthMethod; // explicit per-alias override
 }
 
 export interface ProcessInfo {

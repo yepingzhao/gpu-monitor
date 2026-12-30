@@ -26,6 +26,7 @@ const commands = new Map();
 let activeProvider;
 let changeConfiguration;
 let refreshInterval = 30;
+let authMethods = {};
 const config = { host: 'gpu-a', hostname: 'example.invalid', user: 'tester', port: 22, usePassword: false };
 const pending = [];
 const disposable = { dispose() {} };
@@ -38,7 +39,7 @@ const vscode = {
     createTreeView: (_id, options) => { activeProvider = options.treeDataProvider; return disposable; },
   },
   workspace: {
-    getConfiguration: () => ({ get: key => key === 'refreshInterval' ? refreshInterval : undefined }),
+    getConfiguration: () => ({ get: key => ({ refreshInterval, authMethods })[key] }),
     onDidChangeConfiguration: callback => { changeConfiguration = callback; return disposable; },
   },
   commands: {
@@ -150,6 +151,34 @@ test('silent polling, interval changes and manual upgrades preserve GPU rows', a
     assert.equal(activeProvider.getChildren(server)[0].gpu.utilizationPct, 85);
     assert.deepEqual(events, [server, server, server]);
   } finally {
+    for (const item of context.subscriptions) item.dispose();
+  }
+});
+
+test('changing login method ignores old auth results and hides password commands', async t => {
+  t.mock.method(fs, 'watch', () => ({ close() {} }));
+  const context = { subscriptions: [], secrets: {} };
+  try {
+    authMethods = { 'gpu-a': 'password' };
+    activate(context);
+    assert.equal(activeProvider.getChildren()[0].contextValue, 'server-password');
+    const previous = pending.shift();
+    authMethods = { 'gpu-a': 'keyring' };
+    changeConfiguration({ affectsConfiguration: key => key === 'gpuMonitor.authMethods' });
+    assert.equal(pending.length, 1);
+    pending.shift()({ gpus: [gpu()] });
+    await new Promise(resolve => setImmediate(resolve));
+    const server = activeProvider.getChildren()[0];
+    previous({ gpus: [], needsAuth: true });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(server.status.kind, 'online');
+    assert.equal(server.status.config.authMethod, 'keyring');
+    assert.equal(server.contextValue, 'server');
+    assert.equal(server.command, undefined);
+    await commands.get('gpuMonitor.clearPassword')(server);
+    assert.equal(server.status.kind, 'online');
+  } finally {
+    authMethods = {};
     for (const item of context.subscriptions) item.dispose();
   }
 });

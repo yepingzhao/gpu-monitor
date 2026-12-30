@@ -554,14 +554,21 @@ const server = new Server({ hostKeys: [key] }, client => {
 
   await run(`document.getElementById('settings-open').click()`);
   assert.equal(await run(`document.querySelectorAll('#settings-servers input').length`), 2);
-  await run(`document.querySelectorAll('#settings-servers input')[1].checked = false; document.getElementById('settings-form').requestSubmit()`);
+  const override = process.platform === 'linux' ? 'keyring' : 'key';
+  await run(`document.querySelectorAll('#settings-servers input')[1].checked = false;
+    document.querySelectorAll('#settings-servers select')[1].value = '${override}';
+    document.getElementById('settings-form').requestSubmit()`);
   await until(async () => (await state()).statuses.length === 1 && !await run(`document.getElementById('settings-dialog').open`), 'settings checkbox excludes host');
   assert.deepEqual((await state()).settings.excludedServers, ['smoke-idle']);
+  assert.deepEqual((await state()).settings.authMethods, { 'smoke-idle': override });
+  assert.equal((await state()).hosts[1].authMethod, override);
   await run(`document.getElementById('settings-open').click()`);
   assert.equal(await run(`document.querySelectorAll('#settings-servers input')[1].checked`), false, 'excluded hosts remain visible in settings');
   await pause(150);
   fs.writeFileSync(path.join(artifacts, 'settings.png'), (await win.webContents.capturePage()).toPNG());
-  await run(`document.getElementById('select-all').click(); document.getElementById('settings-form').requestSubmit()`);
+  assert.equal(await run(`document.querySelectorAll('#settings-servers select')[1].value`), override);
+  await run(`document.querySelectorAll('#settings-servers select')[1].value = '';
+    document.getElementById('select-all').click(); document.getElementById('settings-form').requestSubmit()`);
   await until(async () => (await state()).statuses.length === 2 && !await run(`document.getElementById('settings-dialog').open`), 'select all restores hosts');
   await run(`document.getElementById('collapse-all').click()`);
   assert.equal(await run(`[...document.querySelectorAll('details.server')].every(el => !el.open)`), true);
@@ -569,6 +576,8 @@ const server = new Server({ hostKeys: [key] }, client => {
   assert.equal(await run(`[...document.querySelectorAll('details.gpu')].every(el => !el.open)`), true);
 
   await assert.rejects(() => run(`window.monitor.saveSettings({refreshInterval: 0, connectionTimeout: 8, servers: [], excludedServers: []})`));
+  assert.deepEqual((await state()).settings.authMethods, {});
+  await assert.rejects(() => run(`window.monitor.saveSettings({refreshInterval: 5, connectionTimeout: 8, servers: [], excludedServers: [], authMethods: {bad: 'invalid'}})`));
   await run(`window.monitor.saveSettings({refreshInterval: 5, connectionTimeout: 3, servers: [], excludedServers: []})`);
   assert.equal(JSON.parse(fs.readFileSync(path.join(temp, 'data', 'settings.json'))).refreshInterval, 5);
   const settingsFile = path.join(temp, 'data', 'settings.json');

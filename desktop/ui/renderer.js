@@ -177,15 +177,26 @@ function openSettings() {
   $('refresh-value').value = form.elements.refreshInterval.value;
   $('config-path').textContent = state.configPath;
   $('settings-error').textContent = '';
+  $('keyring-hint').hidden = !state.isLinux;
   settingsHosts = state.hosts;
   $('settings-servers').replaceChildren();
   settingsHosts.forEach(config => {
-    const row = node('label', undefined, 'settings-server');
+    const row = node('div', undefined, 'settings-server');
+    const label = node('label');
     const checkbox = node('input'); checkbox.type = 'checkbox'; checkbox.dataset.host = config.host;
     checkbox.checked = state.settings.servers.length ? state.settings.servers.includes(config.host) : !state.settings.excludedServers.includes(config.host);
     checkbox.setAttribute('aria-label', `监控 ${config.host}`);
-    row.append(checkbox, node('span', config.host, 'settings-host'), node('span', `${config.hostname}${config.port !== 22 ? `:${config.port}` : ''}${config.proxyJump ? ` → ${config.proxyJump}` : ''}`, 'settings-address'),
-      node('span', config.usePassword ? '密码' : '密钥', 'auth'));
+    label.append(checkbox, node('span', config.host, 'settings-host'), node('span', `${config.hostname}${config.port !== 22 ? `:${config.port}` : ''}${config.proxyJump ? ` → ${config.proxyJump}` : ''}`, 'settings-address'));
+    const method = node('select', undefined, 'auth');
+    method.dataset.host = config.host;
+    method.setAttribute('aria-label', `${config.host} 登录方式`);
+    method.append(new Option(config.usePassword ? '自动（密码）' : '自动（密钥）', ''),
+      new Option('SSH 密钥', 'key'), new Option('应用密码', 'password'));
+    if (state.isLinux || config.authMethod === 'keyring') {
+      method.append(new Option('系统密钥环', 'keyring'));
+    }
+    method.value = config.authMethod ?? '';
+    row.append(label, method);
     $('settings-servers').append(row);
   });
   if (!settingsHosts.length) { $('settings-servers').append(node('p', 'SSH 配置中尚未发现服务器。', 'empty')); }
@@ -237,9 +248,14 @@ $('settings-form').onsubmit = event => {
   const form = event.currentTarget, submit = form.querySelector('[type="submit"]'); submit.disabled = true;
   const unknownExcluded = state.settings.excludedServers.filter(host => !settingsHosts.some(config => config.host === host));
   const excluded = [...$('settings-servers').querySelectorAll('input')].filter(input => !input.checked).map(input => input.dataset.host);
+  const methods = new Map(Object.entries(state.settings.authMethods));
+  for (const select of $('settings-servers').querySelectorAll('select')) {
+    if (select.value) { methods.set(select.dataset.host, select.value); }
+    else { methods.delete(select.dataset.host); }
+  }
   action(async () => {
     await api.saveSettings({ refreshInterval: Number(form.elements.refreshInterval.value), connectionTimeout: Number(form.elements.connectionTimeout.value),
-      servers: [], excludedServers: [...unknownExcluded, ...excluded] });
+      servers: [], excludedServers: [...unknownExcluded, ...excluded], authMethods: Object.fromEntries(methods) });
     $('settings-dialog').close();
   }, 'settings-error').finally(() => { submit.disabled = false; });
 };

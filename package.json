@@ -99,6 +99,13 @@
     "configuration": {
       "title": "GPU Monitor",
       "properties": {
+        "gpuMonitor.authMethods": {
+          "type": "object",
+          "scope": "machine",
+          "default": {},
+          "additionalProperties": { "type": "string", "enum": ["key", "password", "keyring"] },
+          "description": "Login method by SSH alias. Omit an alias to follow SSH config. Linux keyring uses secret-tool and sshpass."
+        },
         "gpuMonitor.servers": {
           "type": "array",
           "items": { "type": "string" },

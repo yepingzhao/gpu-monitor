@@ -1,4 +1,7 @@
-import { spawn } from 'child_process';
+import { execFile, spawn } from 'child_process';
+import { homedir } from 'os';
+import { join } from 'path';
+import { authMethod } from './auth';
 import { Client } from 'ssh2';
 import { SshHostConfig, GpuInfo, ProcessInfo, FetchResult } from './types';
 
@@ -68,27 +71,75 @@ export async function fetchGpuInfo(
   secrets: SecretStore,
   timeout = 8
 ): Promise<FetchResult> {
-  if (config.usePassword) {
-    return fetchWithPassword(config, secrets, timeout);
-  }
-  return fetchWithKey(config, timeout);
+  const method = authMethod(config);
+  if (method === 'password') { return fetchWithPassword(config, secrets, timeout); }
+  if (method === 'keyring') { return fetchWithKeyring(config, timeout); }
+  return fetchWithOpenSsh(config, timeout);
 }
 
-// ---------------------------------------------------------------------------
-// Key-based: delegate to system ssh (handles ProxyJump transparently)
-// ---------------------------------------------------------------------------
+// Linux Secret Service entries are owned by the user. Never import, cache or
+// clear them through the application's independent password store.
+function fetchWithKeyring(config: SshHostConfig, timeout: number): Promise<FetchResult> {
+  if (process.platform !== 'linux') {
+    return Promise.resolve({ gpus: [], error: 'System keyring login requires Linux' });
+  }
+  return new Promise(resolve => {
+    execFile('secret-tool', ['lookup', 'service', 'ssh', 'host', config.host],
+      { timeout: timeout * 1000, maxBuffer: 16 * 1024, encoding: 'buffer' },
+      (error, password) => {
+        // Do not propagate lookup output or exceptions containing secret data.
+        if (error || !password.length || password.indexOf('\n') === 0) {
+          password.fill(0);
+          const message = error?.code === 'ENOENT' ? 'Install secret-tool (libsecret-tools)'
+            : error?.killed ? 'Keyring lookup timed out'
+            : 'Cannot read SSH password. Check the keyring entry and unlock the keyring.';
+          resolve({ gpus: [], error: message });
+          return;
+        }
+        resolve(fetchWithOpenSsh(config, timeout, password));
+      });
+  });
+}
 
-function fetchWithKey(config: SshHostConfig, timeout: number): Promise<FetchResult> {
+// Use the SSH alias so OpenSSH applies the user's host, port and multiplexing options.
+function fetchWithOpenSsh(config: SshHostConfig, timeout: number, password?: Buffer): Promise<FetchResult> {
   return new Promise((resolve) => {
-    const child = spawn('ssh', [
+    const args = password ? [
+      '-d', '0', 'ssh', '-n', '-T',
+      '-o', 'BatchMode=no',
+      '-o', 'PreferredAuthentications=password',
+      '-o', 'PubkeyAuthentication=no',
+      '-o', 'PasswordAuthentication=yes',
+      '-o', 'NumberOfPasswordPrompts=1',
+      '-o', 'StrictHostKeyChecking=yes',
+    ] : [
       '-o', 'BatchMode=yes',
-      '-o', `ConnectTimeout=${timeout}`,
       '-o', 'StrictHostKeyChecking=accept-new',
+    ];
+    if (config.authMethod === 'key') {
+      args.push('-o', 'PreferredAuthentications=publickey', '-o', 'PubkeyAuthentication=yes');
+    }
+    args.push(
+      '-o', `ConnectTimeout=${timeout}`,
       '-o', 'LogLevel=ERROR',
-      '-o', 'ClearAllForwardings=yes',   // disable RemoteForward/LocalForward from config
-      config.host,     // use alias so SSH reads its own config (ProxyJump etc.)
-      REMOTE_CMD,
-    ], { windowsHide: true });
+      '-o', 'ClearAllForwardings=yes',
+      '--', config.host, REMOTE_CMD,
+    );
+
+    // Desktop launchers may omit ~/.local/bin. Keep the user's PATH precedence.
+    const env = password ? {
+      ...process.env,
+      PATH: `${process.env.PATH || '/usr/bin:/bin'}:${join(homedir(), '.local', 'bin')}`,
+      SSH_ASKPASS_REQUIRE: 'never',
+    } : undefined;
+    const child = spawn(password ? 'sshpass' : 'ssh', args, { windowsHide: true, env });
+    if (password) {
+      // Only sshpass reads the pipe. ssh -n prevents stdin reaching the remote command.
+      // The pipe can close early when reusing a master or when sshpass is missing.
+      child.stdin.on('error', () => password.fill(0));
+      child.stdin.write(password, () => password.fill(0));
+      child.stdin.end('\n');
+    }
 
     let stdout = '';
     let stderr = '';
@@ -96,7 +147,6 @@ function fetchWithKey(config: SshHostConfig, timeout: number): Promise<FetchResu
     child.stdout.on('data', (d: Buffer) => { stdout += d.toString(); });
     child.stderr.on('data', (d: Buffer) => { stderr += d.toString(); });
 
-    // Hard kill after timeout + buffer
     const timer = setTimeout(() => {
       child.kill();
       resolve({ gpus: [], error: `Timeout (${timeout}s)` });
@@ -104,12 +154,24 @@ function fetchWithKey(config: SshHostConfig, timeout: number): Promise<FetchResu
 
     child.on('close', (code) => {
       clearTimeout(timer);
+      if (password && code !== 0) {
+        if (code === 5 || /permission denied/i.test(stderr)) {
+          resolve({ gpus: [], error: 'Password rejected. Check the SSH keyring entry.' });
+          return;
+        }
+        if (code === 6 || code === 7 || /host key verification|host identification has changed/i.test(stderr)) {
+          resolve({ gpus: [], error: 'Verify the SSH host key in a terminal first.' });
+          return;
+        }
+      }
       resolve(parseRemoteResult(stdout, stderr, code));
     });
 
-    child.on('error', (err) => {
+    child.on('error', (err: NodeJS.ErrnoException) => {
       clearTimeout(timer);
-      resolve({ gpus: [], error: `spawn failed: ${err.message}` });
+      const message = password && err.code === 'ENOENT'
+        ? 'Install sshpass on PATH or in ~/.local/bin' : `spawn failed: ${err.message}`;
+      resolve({ gpus: [], error: message });
     });
   });
 }

@@ -1,9 +1,12 @@
 import * as vscode from 'vscode';
 import { parseSshConfig } from './sshConfigParser';
-import { SshHostConfig } from './types';
+import { isAuthMethods, withAuthMethods } from './auth';
+import { AuthMethods, SshHostConfig } from './types';
 
 interface SaveMessage {
   type: 'save';
+  authMethods: AuthMethods;
+  autoHosts: string[];
   refreshInterval: number;
   connectionTimeout: number;
   excludedServers: string[];
@@ -51,6 +54,14 @@ export class SettingsPanel {
         if (msg.type !== 'save')   { return; }
 
         const cfg = vscode.workspace.getConfiguration('gpuMonitor');
+        if (!isAuthMethods(msg.authMethods)) { return; }
+        const previous = cfg.get<AuthMethods>('authMethods') ?? {};
+        const methods = new Map(Object.entries(previous));
+        for (const [host, method] of Object.entries(msg.authMethods)) {
+          methods.set(host, method);
+        }
+        for (const host of msg.autoHosts) { methods.delete(host); }
+        await cfg.update('authMethods', Object.fromEntries(methods), vscode.ConfigurationTarget.Global);
         await cfg.update('refreshInterval',  msg.refreshInterval,  vscode.ConfigurationTarget.Global);
         await cfg.update('connectionTimeout', msg.connectionTimeout, vscode.ConfigurationTarget.Global);
         await cfg.update('excludedServers',  msg.excludedServers,  vscode.ConfigurationTarget.Global);
@@ -65,8 +76,9 @@ export class SettingsPanel {
 
   private _render(): void {
     const cfg = vscode.workspace.getConfiguration('gpuMonitor');
+    const methods = cfg.get<AuthMethods>('authMethods') ?? {};
     this._panel.webview.html = buildHtml({
-      servers:           parseSshConfig(),
+      servers:           withAuthMethods(parseSshConfig(), isAuthMethods(methods) ? methods : {}),
       excludedServers:   cfg.get<string[]>('excludedServers')   ?? [],
       refreshInterval:   cfg.get<number>('refreshInterval')     ?? 30,
       connectionTimeout: cfg.get<number>('connectionTimeout')   ?? 8,
@@ -219,17 +231,17 @@ function buildHtml(data: {
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
   }
-  .auth-chip {
-    font-size: 0.72em;
-    padding: 2px 7px;
-    border-radius: 10px;
-    background: var(--vscode-badge-background, #4d4d4d);
-    color: var(--vscode-badge-foreground, #fff);
-    white-space: nowrap;
-    flex-shrink: 0;
+  .auth-method {
+    font: inherit;
+    font-size: 0.9em;
+    color: var(--vscode-dropdown-foreground);
+    background: var(--vscode-dropdown-background);
+    border: 1px solid var(--vscode-dropdown-border, transparent);
+    padding: 4px;
+    max-width: 45%;
   }
-  .auth-chip.password {
-    background: var(--vscode-inputValidation-warningBackground, #6b4c00);
+  @media (max-width: 600px) {
+    .server-addr { display: none; }
   }
 
   /* ---- Toggle switch ---- */
@@ -336,7 +348,8 @@ function buildHtml(data: {
 <!-- ── Servers ── -->
 <section>
   <div class="section-title">Servers</div>
-  <p class="hint">Detected from ~/.ssh/config — toggle to skip during refresh.</p>
+  <p class="hint">Choose a login method for each SSH alias. Auto follows ~/.ssh/config.</p>
+  ${process.platform === 'linux' ? '<p class="hint">System keyring reads the SSH password by alias using secret-tool and sshpass.</p>' : ''}
   <div class="server-list">
 ${rows}
   </div>
@@ -371,8 +384,11 @@ ${rows}
     document.querySelectorAll('.server-toggle').forEach(cb => {
       if (!cb.checked) { excluded.push(cb.dataset.host); }
     });
+    const methods = [...document.querySelectorAll('.auth-method')];
     vscode.postMessage({
       type: 'save',
+      authMethods: Object.fromEntries(methods.filter(m => m.value).map(m => [m.dataset.host, m.value])),
+      autoHosts: methods.filter(m => !m.value).map(m => m.dataset.host),
       refreshInterval:   parseInt(slider.value, 10),
       connectionTimeout: parseInt(document.getElementById('connectionTimeout').value, 10),
       excludedServers:   excluded,
@@ -388,6 +404,10 @@ ${rows}
 </html>`;
 }
 
+function escapeHtml(value: string): string {
+  return value.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
 function serverRow(s: SshHostConfig, excluded: string[]): string {
   const isEnabled = !excluded.includes(s.host);
   const checkedAttr = isEnabled ? 'checked' : '';
@@ -399,16 +419,25 @@ function serverRow(s: SshHostConfig, excluded: string[]): string {
 
   const proxyStr = s.proxyJump ? ` → ${s.proxyJump}` : '';
 
-  const authLabel = s.usePassword ? '🔒 password' : '🔑 key';
-  const authClass = s.usePassword ? 'auth-chip password' : 'auth-chip';
+  const host = escapeHtml(s.host);
+  const methods = [
+    ['', s.usePassword ? 'Auto (password)' : 'Auto (key)'],
+    ['key', 'SSH key'],
+    ['password', 'Saved password'],
+  ];
+  if (process.platform === 'linux' || s.authMethod === 'keyring') {
+    methods.push(['keyring', 'System keyring']);
+  }
+  const options = methods.map(([value, label]) =>
+    `<option value="${value}"${value === (s.authMethod ?? '') ? ' selected' : ''}>${label}</option>`).join('');
 
   return `    <div class="server-row ${rowClass}">
       <label class="toggle">
-        <input type="checkbox" class="server-toggle" data-host="${s.host}" ${checkedAttr}>
+        <input type="checkbox" class="server-toggle" data-host="${host}" ${checkedAttr}>
         <span class="toggle-track"></span>
       </label>
-      <span class="server-name">${s.host}</span>
-      <span class="server-addr">${addrStr}${proxyStr}</span>
-      <span class="${authClass}">${authLabel}</span>
+      <span class="server-name">${host}</span>
+      <span class="server-addr">${escapeHtml(addrStr + proxyStr)}</span>
+      <select class="auth-method" aria-label="Login method for ${host}" data-host="${host}">${options}</select>
     </div>`;
 }

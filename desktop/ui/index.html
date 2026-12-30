@@ -32,9 +32,10 @@
         <label>连接超时（秒）<input name="connectionTimeout" type="number" min="3" max="300" required></label>
       </div>
       <div class="settings-servers-title"><h3>监控服务器</h3><div><button id="select-all" type="button">全选</button><button id="select-none" type="button">全不选</button></div></div>
-      <p class="muted">自动读取 SSH 配置，取消勾选可跳过对应服务器。</p>
+      <p class="muted">勾选要监控的服务器，在右侧选择登录方式。自动模式遵循 SSH 配置。</p>
+      <p id="keyring-hint" class="muted" hidden>系统密钥环按 SSH 别名读取密码，需要 secret-tool 和 sshpass。</p>
       <div id="settings-servers" class="settings-servers"></div>
-      <p class="muted">密钥认证支持系统 OpenSSH 的 ProxyJump 和 ssh-agent。密码认证使用直接 SSH 连接。</p>
+      <p class="muted">SSH 密钥支持 ssh-agent 和 ProxyJump。选择应用密码后，请点击服务器输入密码，仅支持直连。</p>
       <p id="settings-error" class="error" role="alert"></p>
       <div class="actions"><button type="button" data-close="settings-dialog">取消</button><button type="submit" class="primary">保存设置</button></div>
     </form>

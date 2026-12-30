@@ -1,3 +1,4 @@
+import { authMethod, configKey, isAuthMethods, withAuthMethods } from './auth';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
@@ -6,19 +7,12 @@ import { parseSshConfig } from './sshConfigParser';
 import { fetchGpuInfo, promptPassword } from './gpuMonitor';
 import { GpuMonitorTreeProvider, ServerItem } from './gpuTreeProvider';
 import { SettingsPanel } from './settingsPanel';
-import { SshHostConfig, ServerStatus } from './types';
+import { AuthMethods, SshHostConfig, ServerStatus } from './types';
 
 interface ActiveHostRefresh {
   configKey: string;
   silent: boolean;
   promise: Promise<void>;
-}
-
-function configKey(config: SshHostConfig): string {
-  return JSON.stringify([
-    config.host, config.hostname, config.user, config.port,
-    config.identityFile ?? '', config.proxyJump ?? '', config.usePassword,
-  ]);
 }
 
 // ---------------------------------------------------------------------------
@@ -45,7 +39,8 @@ export function activate(context: vscode.ExtensionContext) {
     const included: string[] = cfg.get('servers') ?? [];
     const excluded: string[] = cfg.get('excludedServers') ?? [];
 
-    let all = parseSshConfig();
+    const methods = cfg.get<AuthMethods>('authMethods') ?? {};
+    let all = withAuthMethods(parseSshConfig(), isAuthMethods(methods) ? methods : {});
 
     if (included.length > 0) {
       all = all.filter(s => included.includes(s.host));
@@ -176,7 +171,7 @@ export function activate(context: vscode.ExtensionContext) {
 
     // Called when user clicks a needs-auth server row OR via right-click menu
     vscode.commands.registerCommand('gpuMonitor.connectWithPassword', async (item: ServerItem) => {
-      if (!item?.status?.config) { return; }
+      if (!item?.status?.config || authMethod(item.status.config) !== 'password') { return; }
       const ok = await promptPassword(item.status.config, context.secrets);
       if (ok) {
         return refreshOne(item.status.config, false);
@@ -184,7 +179,7 @@ export function activate(context: vscode.ExtensionContext) {
     }),
 
     vscode.commands.registerCommand('gpuMonitor.clearPassword', async (item: ServerItem) => {
-      if (!item?.status?.config) { return; }
+      if (!item?.status?.config || authMethod(item.status.config) !== 'password') { return; }
       const host = item.status.config.host;
       await context.secrets.delete(`gpu-monitor.pwd.${host}`);
       activeRefreshes.delete(host);
@@ -199,7 +194,7 @@ export function activate(context: vscode.ExtensionContext) {
 
     vscode.workspace.onDidChangeConfiguration(e => {
       if (e.affectsConfiguration('gpuMonitor.servers') || e.affectsConfiguration('gpuMonitor.excludedServers')
-        || e.affectsConfiguration('gpuMonitor.connectionTimeout')) {
+        || e.affectsConfiguration('gpuMonitor.authMethods') || e.affectsConfiguration('gpuMonitor.connectionTimeout')) {
         reinitialize(false);
       } else if (e.affectsConfiguration('gpuMonitor.refreshInterval')) {
         resetAutoRefresh();

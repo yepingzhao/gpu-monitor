@@ -1,3 +1,4 @@
+import { authMethod, configKey, isAuthMethods, withAuthMethods } from '../src/auth';
 import { app, BrowserWindow, Tray, Menu, ipcMain, nativeImage, dialog, shell, safeStorage, screen } from 'electron';
 import { promises as fs, watchFile, unwatchFile } from 'fs';
 import * as path from 'path';
@@ -5,7 +6,7 @@ import { createHash } from 'crypto';
 import { pathToFileURL } from 'url';
 import { fetchGpuInfo, SecretStore } from '../src/gpuClient';
 import { parseSshConfig } from '../src/sshConfigParser';
-import { ServerStatus, SshHostConfig } from '../src/types';
+import { AuthMethods, ServerStatus, SshHostConfig } from '../src/types';
 import { trayWindowBounds } from './trayPlacement';
 
 const isLinux = process.platform === 'linux';
@@ -15,9 +16,10 @@ interface Settings {
   connectionTimeout: number;
   servers: string[];
   excludedServers: string[];
+  authMethods: AuthMethods;
 }
 
-const defaults: Settings = { refreshInterval: 30, connectionTimeout: 8, servers: [], excludedServers: [] };
+const defaults: Settings = { refreshInterval: 30, connectionTimeout: 8, servers: [], excludedServers: [], authMethods: {} };
 let settings = defaults;
 let statuses: ServerStatus[] = [];
 let hosts: SshHostConfig[] = [];
@@ -59,8 +61,11 @@ function validateSettings(value: unknown): Settings {
       && list.every(host => typeof host === 'string' && host.length > 0))) {
     throw new Error('刷新间隔需为 5–86400 秒，连接超时需为 3–300 秒，服务器列表需为 SSH 别名。');
   }
+  if (s.authMethods !== undefined && !isAuthMethods(s.authMethods)) {
+    throw new Error('登录方式必须按 SSH 别名指定为 key、password 或 keyring。');
+  }
   return { refreshInterval: s.refreshInterval, connectionTimeout: s.connectionTimeout,
-    servers: s.servers, excludedServers: s.excludedServers };
+    servers: s.servers, excludedServers: s.excludedServers, authMethods: s.authMethods ?? {} };
 }
 
 function secretPath(key: string): string {
@@ -88,13 +93,6 @@ async function ensurePasswordStorage(): Promise<void> {
   }
 }
 
-function configKey(config: SshHostConfig): string {
-  return JSON.stringify([
-    config.host, config.hostname, config.user, config.port,
-    config.identityFile ?? '', config.proxyJump ?? '', config.usePassword,
-  ]);
-}
-
 function isVisibleRefresh(): boolean {
   for (const active of activeRefreshes.values()) {
     if (!active.silent) { return true; }
@@ -103,7 +101,7 @@ function isVisibleRefresh(): boolean {
 }
 
 function snapshot() {
-  return { settings, statuses, hosts, error, configPath, refreshing: isVisibleRefresh() };
+  return { settings, statuses, hosts, error, configPath, isLinux, refreshing: isVisibleRefresh() };
 }
 
 function publish() {
@@ -167,7 +165,7 @@ async function refreshAll(silent = false, settingsChanged = false) {
     .map(s => `${s.config.host}\0${configKey(s.config)}\0${s.kind}`).join('\n');
   const beforeError = error;
   try {
-    hosts = parseSshConfig(configPath);
+    hosts = withAuthMethods(parseSshConfig(configPath), settings.authMethods);
     const previous = new Map(statuses.map(s => [s.config.host, s]));
     const nextStatuses: ServerStatus[] = hosts
       .filter(c => settings.servers.length
@@ -289,7 +287,7 @@ function registerIpc() {
       const items: Electron.MenuItemConstructorOptions[] = [
         { label: '刷新此服务器', click: () => resolve('refresh') },
       ];
-      if (status.config.usePassword) {
+      if (authMethod(status.config) === 'password') {
         items.push({ label: '连接 / 设置密码', click: () => resolve('password') },
           { label: '清除已保存密码', click: () => resolve('clear-password') });
       }
@@ -311,7 +309,7 @@ function registerIpc() {
     await refreshAll(false);
   });
   handle('password', async (host: unknown, password: unknown) => {
-    const status = statuses.find(s => s.config.host === host && s.config.usePassword);
+    const status = statuses.find(s => s.config.host === host && authMethod(s.config) === 'password');
     if (!status || typeof password !== 'string' || password.length === 0) {
       throw new Error('请选择密码认证服务器并输入密码。');
     }
@@ -323,7 +321,7 @@ function registerIpc() {
     await refreshServer(host);
   });
   handle('clear-password', async (host: unknown) => {
-    if (typeof host !== 'string' || !statuses.some(s => s.config.host === host)) {
+    if (typeof host !== 'string' || !statuses.some(s => s.config.host === host && authMethod(s.config) === 'password')) {
       throw new Error('未知服务器。');
     }
     await waitForActiveRefreshes();

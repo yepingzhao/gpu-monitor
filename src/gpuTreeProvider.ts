@@ -1,3 +1,4 @@
+import { authMethod } from './auth';
 import * as vscode from 'vscode';
 import { ServerStatus, GpuInfo, ProcessInfo } from './types';
 
@@ -27,7 +28,7 @@ export class ServerItem extends vscode.TreeItem {
     // contextValue drives right-click menu visibility
     this.contextValue = status.kind === 'needs-auth'
       ? 'server-needs-auth'
-      : status.config.usePassword ? 'server-password' : 'server';
+      : authMethod(status.config) === 'password' ? 'server-password' : 'server';
     this._applyDecoration();
   }
 

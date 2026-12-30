@@ -10,7 +10,7 @@ A Cursor / VS Code extension that monitors NVIDIA GPU usage across your SSH serv
 - **Visual memory bar** — `[████████░░]` per GPU
 - **Process list** — which processes are using each GPU (collapsed by default, click to expand)
 - **Auto-sync** — reloads server list when `~/.ssh/config` changes
-- **Password auth** — prompts once, stores securely in VS Code Secret Storage
+- **Per-server login** — SSH keys, saved passwords, or a Linux system keyring
 - **Settings UI** — gear icon in panel header
 
 ## Requirements
@@ -51,9 +51,9 @@ The same commands work in a Linux shell (`bash` instead of PowerShell). Linux de
 - Choose **打开主窗口** in the quick view or tray menu, or double-click the tray icon on Windows, to restore the full window. The quick view's **设置** button opens settings in the main window. Choose **退出** in the tray menu to quit both windows.
 - Windows controls whether the icon appears directly on the taskbar or under **Show hidden icons**. You can drag it between these areas or change taskbar settings.
 - A second launch restores the existing window. Use `npm start -- --hidden` from `desktop` to start in the tray.
-- The settings dialog supports refresh interval, connection timeout, per-server monitoring checkboxes, and opening the SSH config. SSH config changes are reloaded automatically. Existing include/exclude settings are reflected by the checkboxes.
-- Key authentication uses system OpenSSH (`ssh` must be on `PATH`), including `ProxyJump` and `ssh-agent`. Password authentication uses direct `ssh2` connections, as in the extension; password connections through `ProxyJump` are not supported.
-- Passwords are encrypted with Electron `safeStorage` (Windows DPAPI, Linux Secret Service) under the app's user data directory, separately from VS Code secrets. On Linux a running GNOME Keyring or KWallet is required to save passwords. Use **清除密码** to remove a saved password.
+- The settings dialog supports refresh interval, connection timeout, per-server monitoring checkboxes and login methods, and opening the SSH config. SSH config changes are reloaded automatically. Existing include/exclude settings are reflected by the checkboxes.
+- SSH keys and Linux system keyring login use OpenSSH. App-saved passwords use direct `ssh2` connections without `ProxyJump`. See [Authentication](#authentication) for setup.
+- App-saved passwords are encrypted with Electron `safeStorage` (Windows DPAPI, Linux Secret Service) under the app's user data directory, separately from VS Code secrets. On Linux a running GNOME Keyring or KWallet is required to save passwords. Use **清除密码** to remove a saved password.
 - Desktop settings and encrypted passwords are stored in `%APPDATA%\gpu-monitor-desktop` on Windows and `${XDG_CONFIG_HOME:-~/.config}/gpu-monitor-desktop` on Linux.
 
 Build and test from `desktop`:
@@ -100,13 +100,35 @@ Click the **⚙ gear icon** in the GPU Monitor panel, or edit settings manually:
 | `gpuMonitor.connectionTimeout` | `8` | SSH connection timeout (seconds) |
 | `gpuMonitor.excludedServers` | `[]` | Host aliases to skip |
 | `gpuMonitor.servers` | `[]` | Only monitor these hosts (empty = all) |
+| `gpuMonitor.authMethods` | `{}` | Login method overrides by SSH alias on this machine |
 
 ## Authentication
 
-| Type | How it works |
+Choose the login method beside each alias in **Settings** (desktop **设置 → 监控服务器**). The desktop and extension save their choices separately. Changing methods leaves stored credentials in place.
+
+| Setting | Behavior |
 |---|---|
-| **SSH key** | Uses your system `ssh` command — ProxyJump, `ssh-agent`, etc. all work automatically |
-| **Password** | Click the 🔑 key icon next to the server. Password is stored in VS Code Secret Storage and reused on subsequent refreshes. Right-click → *Clear Saved Password* to reset. |
+| Auto (default) | Uses the saved-password flow when the host block specifies `PreferredAuthentications` with `password` and without `publickey`. Otherwise uses non-interactive OpenSSH. |
+| SSH key (`key`) | Forces public-key authentication with system OpenSSH, including `ssh-agent` and `ProxyJump`. |
+| Saved password (`password`) | Click the server to enter a password. VS Code uses Secret Storage and the desktop app uses its own encrypted store. Right-click the server to clear the app's copy. |
+| System keyring (`keyring`, Linux) | Reads an existing Secret Service password by SSH alias and uses `sshpass` with OpenSSH password authentication. |
+
+For manual configuration, use `"authMethods": {"lab-a": "keyring", "lab-b": "key"}` in the desktop app's `settings.json`, or `"gpuMonitor.authMethods": {"lab-a": "keyring", "lab-b": "key"}` in VS Code user settings. Remove an alias to restore Auto. Store only method names in these settings.
+
+### Linux system keyring
+
+Use an unlocked desktop keyring. If your terminal already uses `secret-tool lookup service ssh host lab-a`, select **系统密钥环** for `lab-a` and save. No shell functions or extra copy of the password are needed.
+
+For a new Ubuntu setup, replace `lab-a` with the exact `Host` alias from `~/.ssh/config`. Verify the server fingerprint with your administrator on first connection.
+
+```bash
+sudo apt install libsecret-tools sshpass
+ssh lab-a
+# After returning to your local terminal, enter the password at the prompt.
+secret-tool store --label="SSH lab-a" service ssh host lab-a
+```
+
+The client also finds `sshpass` in `~/.local/bin`. It passes the password through a pipe and requires a known SSH host key. OpenSSH can reuse a configured ControlMaster. Any jump host must already support non-interactive login. If lookup or authentication fails, check the alias, unlock the keyring or repeat the store command to update the password. GPU Monitor does not modify keyring entries or fall back to a different credential.
 
 ## Updating
 

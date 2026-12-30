@@ -1,3 +1,4 @@
+import { authMethod } from './auth';
 import * as vscode from 'vscode';
 import { SshHostConfig, FetchResult } from './types';
 import { fetchGpuInfo as fetch } from './gpuClient';
@@ -8,7 +9,7 @@ export async function fetchGpuInfo(
 ): Promise<FetchResult> {
   const timeout = vscode.workspace.getConfiguration('gpuMonitor').get<number>('connectionTimeout') ?? 8;
   const result = await fetch(config, secrets, timeout);
-  if (config.usePassword && result.error?.toLowerCase().includes('auth')) {
+  if (authMethod(config) === 'password' && result.error?.toLowerCase().includes('auth')) {
     vscode.window.showWarningMessage(
       `GPU Monitor: Authentication failed for ${config.host}. Password cleared – connect again to enter a new password.`
     );
